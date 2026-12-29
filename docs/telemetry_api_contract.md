@@ -203,9 +203,13 @@ it contains no sample coordinates:
   "packet_fresh": false,
   "is_fresh": false,
   "is_stale": true,
-  "error": "GPS receiver module is not configured"
+  "error": "GPS receiver module is not configured",
+  "enabled": true
 }
 ```
+
+Direct serial GPS (`gps_serial_port` and `gps_baud_rate`) adds the fields listed
+in [physical_gps.md](physical_gps.md) and defaults to a 2 second threshold.
 
 `latest` is `null` before any packet; invalid packets are represented with null
 position fields and `fix_valid: false`. GPS `status` values include `unavailable`,

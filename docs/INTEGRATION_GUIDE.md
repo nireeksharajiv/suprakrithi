@@ -209,6 +209,11 @@ parsing tests do not need it. The runtime publishes snapshots through `get_gps_s
 `get_system_snapshot()["gps"]`. See
 [telemetry_api_contract.md](telemetry_api_contract.md) for field meanings,
 freshness and limitations. No physical GPS module or fix has been validated.
+
+The runtime can also read a serial receiver directly, without a configuration
+file: `--enable-gps --gps-serial-port COM4 --gps-baud-rate 9600` (example values).
+See [physical_gps.md](physical_gps.md). Use one GPS source per runtime.
+
 For standalone runtime development (without FastAPI), Android JSON can be
 received with `python tools/run_supra.py --no-imu --no-camera --gps-websocket`
 or `python tools/telemetry_service.py --gps-websocket`; use ADB reverse for
@@ -266,4 +271,5 @@ detect damage, so its damaged count is blank and not zero.
   classify damage independently.
 - There is no sensor fusion, global UAV positioning, flight control or
   autonomous navigation.
-- GPS receiver hardware and port/baud compatibility have not been validated.
+- Serial GPS has automated mocked-input coverage, but GPS receiver hardware and
+  port/baud compatibility have not been validated.

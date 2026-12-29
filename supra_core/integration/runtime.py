@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from supra_core.integration.state import IntegrationState
 from supra_core.telemetry.imu_service import IMUTelemetryService
+from supra_core.telemetry.serial_gps_service import SerialGPSTelemetryService
 from supra_core.telemetry.service import TelemetryService
 from supra_core.telemetry.state import TelemetryState
 
@@ -38,6 +39,10 @@ class SupraRuntime:
         self,
         *,
         enable_imu: bool = True,
+        gps_serial_port: str | None = None,
+        gps_baud_rate: int | None = None,
+        gps_read_timeout: float = 1.0,
+        gps_reconnect_interval: float = 3.0,
         enable_camera: bool = True,
         enable_ml: bool = False,
         stream_config: str | Path = ROOT / "config" / "stream_config.json",
@@ -62,7 +67,7 @@ class SupraRuntime:
         gps_host: str = "0.0.0.0",
         gps_port: int = 8766,
         gps_log_dir: str | Path = ROOT / "data" / "logs" / "gps",
-        gps_stale_after_seconds: float = 30.0,
+        gps_stale_after_seconds: float | None = None,
         gps_shutdown_timeout_seconds: float = 5.0,
         reader_factory: Callable[..., Any] | None = None,
         detector_factory: Callable[..., Any] | None = None,
@@ -72,10 +77,24 @@ class SupraRuntime:
         worker_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.enable_imu = enable_imu
+        self.gps_serial_port = gps_serial_port
+        self.gps_baud_rate = gps_baud_rate
+        self.gps_read_timeout = gps_read_timeout
+        self.gps_reconnect_interval = gps_reconnect_interval
+        if enable_gps and bool(gps_serial_port) != (gps_baud_rate is not None):
+            raise ValueError("direct serial GPS requires both gps_serial_port and gps_baud_rate")
+        # A port and baud rate select the direct serial service; otherwise GPS
+        # comes from the injected receiver module, if one is configured.
+        self._gps_direct_serial = bool(enable_gps and gps_serial_port)
+        if self._gps_direct_serial and gps_receiver_module is not None:
+            raise ValueError("choose either a direct serial GPS port or a GPS receiver module")
+        if gps_stale_after_seconds is None:
+            gps_stale_after_seconds = 2.0 if self._gps_direct_serial else 30.0
         self.enable_camera = enable_camera
         self.enable_ml = enable_ml
         self.enable_gps = enable_gps or gps_receiver_module is not None
         self.gps_receiver_module = gps_receiver_module
+        self._gps_configured = self._gps_direct_serial or gps_receiver_module is not None
         self.gps_host, self.gps_port = gps_host, gps_port
         self.gps_log_dir = Path(gps_log_dir)
         for name, port in (("imu_port", imu_port), ("gps_port", gps_port)):
@@ -125,6 +144,7 @@ class SupraRuntime:
             camera_frame_stale_after_seconds=camera_frame_stale_after_seconds,
             aruco_stale_after_seconds=aruco_stale_after_seconds,
             pose_stale_after_seconds=pose_stale_after_seconds,
+            gps_stale_after_seconds=gps_stale_after_seconds,
         )
         self.telemetry_state = TelemetryState(
             gps_stale_after_seconds=gps_stale_after_seconds,
@@ -132,12 +152,13 @@ class SupraRuntime:
         )
         self.telemetry_state.set_receiver_status("imu", "unavailable")
         self.telemetry_state.set_receiver_status(
-            "gps", "unavailable" if self.enable_gps and gps_receiver_module is None else
-            "disabled" if not self.enable_gps else "starting",
+            "gps", "disabled" if not self.enable_gps else
+            "starting" if self._gps_configured else "unavailable",
         )
         self.telemetry_service: TelemetryService | None = None
         self._gps_close_task: asyncio.Task | None = None
         self.imu_service: IMUTelemetryService | None = None
+        self.gps_service: SerialGPSTelemetryService | None = None
         self.reader = None
         self.detector = None
         self.pose_estimator = None
@@ -167,11 +188,13 @@ class SupraRuntime:
             "connected": False, "fresh": False, "last_packet_age_ms": None,
             "telemetry": None,
         }, enabled=self.enable_imu)
+        self.state.set_gps_connection(False, enabled=self.enable_gps)
         self.state.set_component("imu", "starting" if self.enable_imu else "disabled")
+        gps_unconfigured = self.enable_gps and not self._gps_configured
         self.state.set_component(
-            "gps", "starting" if self.enable_gps and self.gps_receiver_module is not None else
-            "unavailable" if self.enable_gps else "disabled",
-            error="GPS receiver module is not configured" if self.enable_gps and self.gps_receiver_module is None else None,
+            "gps", "disabled" if not self.enable_gps else
+            "unavailable" if gps_unconfigured else "starting",
+            error="GPS receiver module is not configured" if gps_unconfigured else None,
         )
         self.state.set_component("camera", "starting" if self.enable_camera else "disabled")
         self.state.set_component("aruco", "starting" if self.enable_camera else "disabled")
@@ -263,8 +286,30 @@ class SupraRuntime:
                 self.telemetry_state.set_receiver_status("gps", "error", message)
                 self.state.set_component("gps", "error", message)
                 logger.exception("GPS component failed to start; other services continue")
-        elif self.enable_gps:
+        elif self.enable_gps and not self._gps_direct_serial:
             self.telemetry_state.set_receiver_status("gps", "unavailable", "GPS receiver module is not configured")
+
+        if self._gps_direct_serial:
+            try:
+                self.gps_service = SerialGPSTelemetryService(
+                    self.gps_serial_port, self.gps_baud_rate,
+                    read_timeout=self.gps_read_timeout,
+                    reconnect_interval=self.gps_reconnect_interval,
+                    on_reading=self._publish_serial_gps,
+                    on_connection=self._serial_gps_connection,
+                )
+                self.telemetry_state.set_receiver_status("gps", "listening")
+                await self.gps_service.start()
+                self.state.set_component("gps", "waiting", details={
+                    "serial_port": self.gps_serial_port,
+                    "baud_rate": self.gps_baud_rate,
+                })
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                self.state.set_gps_connection(False, message, enabled=True)
+                self.telemetry_state.set_receiver_status("gps", "error", message)
+                self.state.set_component("gps", "error", message)
+                logger.exception("GPS component failed to start; continuing without GPS")
 
         if self.enable_camera:
             self._start_camera()
@@ -296,6 +341,22 @@ class SupraRuntime:
     def _publish_imu_packet(self, packet: dict[str, Any]) -> None:
         calibrated = self.imu_service.get_snapshot() if self.imu_service is not None else None
         self.telemetry_state.update_imu(packet, calibrated=calibrated)
+
+    def _serial_gps_connection(self, connected: bool, error: str | None = None) -> None:
+        self.state.set_gps_connection(connected, error, enabled=True)
+        self.telemetry_state.set_connection("gps", connected)
+        self.telemetry_state.set_receiver_status("gps", "listening", error)
+
+    def _publish_serial_gps(self, reading: dict[str, Any]) -> None:
+        """Publish one serial reading to both states, using the shared packet field names."""
+        self.state.update_gps(reading)
+        course = reading.get("course_deg")
+        self.telemetry_state.update_gps({
+            **reading,
+            "course_over_ground_deg": None if course is None else course % 360,
+            "measurement_timestamp_utc": reading.get("utc_timestamp"),
+            "packet_sequence": reading.get("sequence_number"),
+        })
 
     def _start_camera(self) -> None:
         reader_start_attempted = False
@@ -605,6 +666,19 @@ class SupraRuntime:
             await stop_service("ML worker", self.ml_worker, "ml")
             await stop_service("camera reader", self.reader, "camera")
 
+            if self.gps_service is not None:
+                try:
+                    await self.gps_service.stop()
+                    self.gps_service = None
+                    self.state.set_gps_connection(False, enabled=self.enable_gps)
+                    self.telemetry_state.set_receiver_status("gps", "stopped")
+                except Exception as exc:
+                    unconfirmed.add("gps")
+                    message = f"shutdown: {type(exc).__name__}: {exc}"
+                    self._shutdown_errors["gps"] = message
+                    self.state.set_component("gps", "error", message)
+                    logger.exception("GPS receiver shutdown failed")
+
             for name, worker, timeout, component in (
                 ("camera processor", self._camera_thread, 3.0, "camera"),
                 ("ML monitor", self._ml_monitor_thread, 1.0, "ml"),
@@ -730,7 +804,7 @@ class SupraRuntime:
                                      model_path=self._ml_model_path)
         snapshot = self.state.get_system_snapshot()
         telemetry = self.telemetry_state.get_combined()
-        snapshot["gps"] = telemetry["gps"]
+        snapshot["gps"] = self._gps_view(snapshot["gps"], telemetry["gps"])
         snapshot["imu"].update({
             "raw": (telemetry["imu"]["latest"] or {}).get("raw"),
             "calibrated": (telemetry["imu"]["latest"] or {}).get("calibrated"),
@@ -777,7 +851,12 @@ class SupraRuntime:
 
     def get_gps_snapshot(self) -> dict[str, Any]:
         """Return GPS status and latest valid fix as a defensive copy."""
-        return self.telemetry_state.get_gps_status()
+        return self._gps_view(self.state.get_gps_snapshot(), self.telemetry_state.get_gps_status())
+
+    def _gps_view(self, integration: dict[str, Any], telemetry: dict[str, Any]) -> dict[str, Any]:
+        """TelemetryState is authoritative; direct serial adds its own detail fields."""
+        extra = integration if self._gps_direct_serial else {}
+        return {**extra, **telemetry, "enabled": self.enable_gps}
 
     def get_camera_status(self) -> dict[str, Any]:
         return self.get_system_snapshot()["camera"]
